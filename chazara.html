@@ -930,7 +930,7 @@ const PENDING_KEY = 'chazara_pending_v1';
 let transientOffline = false;
 const expandedGroups = new Set();
 // bump on every change to the file, so it's clear which copy is in use
-const APP_VERSION = '4.9';
+const APP_VERSION = '4.11';
 // Where updates are published (version.json + chazara.html). Empty = updates are off.
 // The launcher (app\launch.vbs) reads this same line, so it is the only place to set it.
 const UPDATE_BASE_URL = 'https://raw.githubusercontent.com/tochnatorati-lab/kinyan-torati/main/';
@@ -1039,6 +1039,14 @@ el('btn-delete-key').addEventListener('click', () => {
 
 // ---------- Model calls ----------
 function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+// a connection that drops while the computer is online (a filter like NetFree, a busy line) is usually gone a few seconds later: try again before giving up
+async function fetchRetry(url, opts){
+  const delays = [2500, 6000, 12000];
+  for(let attempt = 0; ; attempt++){
+    try{ return await fetch(url, opts); }
+    catch(e){ if(!isNetworkError(e) || !navigator.onLine || attempt >= delays.length) throw e; await sleep(delays[attempt]); }
+  }
+}
 
 let MODELS = ['gemini-3.8-flash','gemini-3.6-flash','gemini-2.5-flash','gemini-2.5-flash-lite'];
 let goodModel = null, modelsDiscovered = false;
@@ -1084,7 +1092,7 @@ async function callClaudeRawOnce(systemPrompt, userText, key, model, json){
   // JSON mode: Google escapes quotes itself, so ד"ה / רש"י inside a field can't break the answer
   if(json && !noJsonMode.has(model)) gc.responseMimeType = 'application/json';
   if(Object.keys(gc).length) body.generationConfig = gc;
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+  const response = await fetchRetry(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
     method: 'POST', headers: { 'Content-Type':'application/json' },
     body: JSON.stringify(body)
   });
@@ -1216,7 +1224,7 @@ function hebraizeLocators(text){
   if(!text) return text;
   return text.replace(/(סימן|סעיף|פרק|דף|הלכה|משנה|פסוק|ס"ק|סק)\s+(\d+)/g, (m, word, num) => `${word} ${toHebrewNumeral(Number(num))}`);
 }
-function hebraizeCardFields(obj){ ['topic','summary','question','highlight','answer'].forEach(f => { if(obj[f]) obj[f] = hebraizeLocators(obj[f]); }); return obj; }
+function hebraizeCardFields(obj){ ['topic','summary','question','highlight','answer'].forEach(f => { if(obj[f] != null && typeof obj[f] !== 'string') obj[f] = Array.isArray(obj[f]) ? obj[f].join(' ') : String(obj[f]); if(obj[f]) obj[f] = hebraizeLocators(obj[f]); }); return obj; }
 
 // ---------- Library data ----------
 const TANAKH_BOOKS=[['בראשית','Genesis'],['שמות','Exodus'],['ויקרא','Leviticus'],['במדבר','Numbers'],['דברים','Deuteronomy'],['יהושע','Joshua'],['שופטים','Judges'],['שמואל א','I Samuel'],['שמואל ב','II Samuel'],['מלכים א','I Kings'],['מלכים ב','II Kings'],['ישעיהו','Isaiah'],['ירמיהו','Jeremiah'],['יחזקאל','Ezekiel'],['הושע','Hosea'],['יואל','Joel'],['עמוס','Amos'],['עובדיה','Obadiah'],['יונה','Jonah'],['מיכה','Micah'],['נחום','Nahum'],['חבקוק','Habakkuk'],['צפניה','Zephaniah'],['חגי','Haggai'],['זכריה','Zechariah'],['מלאכי','Malachi'],['תהלים','Psalms'],['משלי','Proverbs'],['איוב','Job'],['שיר השירים','Song of Songs'],['רות','Ruth'],['איכה','Lamentations'],['קהלת','Ecclesiastes'],['אסתר','Esther'],['דניאל','Daniel'],['עזרא','Ezra'],['נחמיה','Nehemiah'],['דברי הימים א','I Chronicles'],['דברי הימים ב','II Chronicles']];
@@ -1860,7 +1868,7 @@ async function runRangeJob(job){
       const newCards = dropNearDuplicates(await generateRangeSegmentCards(job, sec, label, base.get(sec), comm), cards.filter(c => c.folderLabel === job.folderLabel || c.sourceRef === label));
       cards.push(...newCards); saveCards(); job.added = (job.added || 0) + newCards.length; fails = 0;
     }catch(e){
-      if(isNetworkError(e) || ++fails >= 2) throw e; // two failures in a row = a real problem (key, quota); stop and keep the place
+      if(!navigator.onLine || ++fails >= 2) throw e; // two failures in a row = a real problem (key, quota, blocked connection); stop and keep the place
       failedLabels.push(label);
     }
     doneIdx.add(i); job.doneIdx = [...doneIdx]; job.done = doneIdx.size; savePending();
@@ -1874,7 +1882,9 @@ let pendingJobs = [];
 let processingQueue = false;
 function loadPending(){ try{ pendingJobs = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); }catch(e){ pendingJobs = []; } }
 function savePending(){ try{ localStorage.setItem(PENDING_KEY, JSON.stringify(pendingJobs)); }catch(e){} }
-function isNetworkError(e){ return e instanceof TypeError || !navigator.onLine; }
+// only a failed fetch is a network error; a bug in the code (also a TypeError) must show up as an error, not wait forever for "network"
+function isNetworkError(e){ return !navigator.onLine || (e instanceof TypeError && /fetch|network|load failed/i.test(e.message || '')); }
+const CONN_ERR = 'החיבור לשרת נקטע באמצע (אולי עומס, או חסימה של סינון כמו נטפרי). ננסה להמשיך אוטומטית כל כמה דקות, ואפשר ללחוץ "נתח עכשיו".';
 function jobLabel(job){
   if(job.kind === 'picker') return job.folderLabel;
   if(job.kind === 'range') return job.folderLabel + (job.done && job.total ? ` (${job.done} מתוך ${job.total})` : '');
@@ -1898,46 +1908,64 @@ async function runJob(job){
   return newCards.length;
 }
 function enqueueJob(job){ pendingJobs.push(job); savePending(); renderPending(); }
+let jobsRunning = 0; // a job the user just started; the automatic queue retry waits for it
 async function submitJob(job){
   job.id = Date.now().toString() + Math.random().toString(36).slice(2,5);
   if(!navigator.onLine){ enqueueJob(job); return { queued:true }; }
+  jobsRunning++;
   try{ return { count: await runJob(job) }; }
   catch(e){
-    if(isNetworkError(e)){ enqueueJob(job); return { queued:true, partial: job.added || 0 }; }
+    if(isNetworkError(e)){ if(navigator.onLine){ job.error = CONN_ERR; job.errNet = true; } enqueueJob(job); return { queued:true, online: navigator.onLine, partial: job.added || 0 }; }
     // a long range that stopped midway keeps its place in the queue, so "נתח עכשיו" continues from there
-    if(job.kind === 'range' && job.done){ job.error = String(e.message || e).slice(0,160); enqueueJob(job); }
+    if(job.kind === 'range' && job.done){ job.error = String(e.message || e).slice(0,160); job.errNet = false; job.errAt = Date.now(); enqueueJob(job); }
     throw e;
-  }
+  } finally { jobsRunning--; }
 }
-async function processQueue(){
-  if(processingQueue || !pendingJobs.length || !navigator.onLine || !getApiKey()) return;
-  processingQueue = true; let done = 0;
+async function processQueue(manual){
+  if(processingQueue || !pendingJobs.length || !navigator.onLine || (jobsRunning && manual !== true)) return;
+  if(!getApiKey()){ if(manual === true) showToast('צריך להגדיר מפתח API בהגדרות קודם.'); return; }
+  processingQueue = true; let done = 0, lastErr = '';
+  if(manual === true) showToast('מנתח את הממתינים...');
   try{
     for(const job of [...pendingJobs]){
+      // automatic retries skip a job that failed for a real reason (quota, missing text) in the last hour; "נתח עכשיו" tries everything
+      if(manual !== true && job.error && !job.errNet && Date.now() - (job.errAt || 0) < 3600000) continue;
       try{ await runJob(job); pendingJobs = pendingJobs.filter(j => j.id !== job.id); savePending(); done++; renderPending(); }
-      catch(e){ if(isNetworkError(e)) break; job.error = String(e.message || e).slice(0,160); savePending(); renderPending(); }
+      catch(e){
+        const net = isNetworkError(e);
+        job.error = net ? (navigator.onLine ? CONN_ERR : '') : String(e.message || e).slice(0,160); job.errNet = net; job.errAt = Date.now();
+        lastErr = job.error; savePending(); renderPending();
+        if(net) break;
+      }
     }
-  } finally { processingQueue = false; }
+  } finally { processingQueue = false; renderPending(); }
   if(done) showToast(`נותחו ${done} רשומות מהתור`);
+  else if(manual === true && lastErr) showToast('הניתוח לא הצליח: ' + lastErr.slice(0, 120));
 }
 function renderPending(){
   const box = el('pending-box');
   if(!pendingJobs.length){ box.style.display = 'none'; box.innerHTML = ''; return; }
   box.style.display = 'block';
-  box.innerHTML = `<div><b>⏳ ${pendingJobs.length} ממתינים לניתוח</b> <span class="hint">— ינותחו אוטומטית כשתהיה רשת</span></div>`
+  box.innerHTML = `<div><b>⏳ ${pendingJobs.length} ממתינים לניתוח</b> <span class="hint">— ${navigator.onLine ? 'ננסה שוב אוטומטית כל כמה דקות' : 'ינותחו אוטומטית כשתהיה רשת'}</span></div>`
     + pendingJobs.map(j => `<div class="pending-item"><span>${escapeHtml(jobLabel(j))}${j.error ? `<div class="p-err">${escapeHtml(j.error)}</div>` : ''}</span><button data-del-job="${escapeHtml(j.id)}" title="הסר">✕</button></div>`).join('')
     + `<button class="btn small secondary" id="btn-process-queue" style="margin-top:8px;">נתח עכשיו</button>`;
   box.querySelectorAll('[data-del-job]').forEach(b => b.addEventListener('click', () => { pendingJobs = pendingJobs.filter(j => j.id !== b.dataset.delJob); savePending(); renderPending(); }));
-  el('btn-process-queue').addEventListener('click', () => { if(!navigator.onLine){ showToast('אין חיבור לרשת כרגע'); return; } processQueue(); });
+  el('btn-process-queue').addEventListener('click', () => { if(!navigator.onLine){ showToast('אין חיבור לרשת כרגע'); return; } if(processingQueue){ showToast('הניתוח כבר רץ...'); return; } processQueue(true); });
 }
 function updateNetStatus(){ const on = navigator.onLine, n = el('net-status'); n.className = 'net-status ' + (on?'on':'off'); n.textContent = on ? 'מחובר' : 'אופליין'; }
 window.addEventListener('online', updateNetStatus); window.addEventListener('offline', updateNetStatus); updateNetStatus();
-window.addEventListener('online', processQueue);
+window.addEventListener('online', () => { renderPending(); processQueue(); });
+window.addEventListener('offline', renderPending);
+// "online" fires only after the computer was offline. A job that stopped while the computer stayed online (dropped connection, filter) is retried every few minutes and when the window comes back into view.
+setInterval(() => { if(pendingJobs.length && !document.hidden) processQueue(); }, 4 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden && pendingJobs.length) processQueue(); });
 function showJobResult(res, label){
   const skipNote = (!res.queued && skippedLabels.length) ? ` (לא נמצא טקסט במקורות עבור: ${[...new Set(skippedLabels)].join(', ')} — דולג)` : '';
   const failNote = (!res.queued && failedLabels.length) ? ` לא הצלחתי ליצור כרטיסיות עבור: ${failedLabels.join(', ')}.` : '';
   el('new-confirm').textContent = res.queued
-    ? (res.partial ? `נוספו ${res.partial} כרטיסיות ל"${label}". השאר ינותח אוטומטית כשתהיה רשת.` : `נשמר: "${label}" — ינותח אוטומטית כשתהיה רשת.`)
+    ? (res.online
+        ? (res.partial ? `נוספו ${res.partial} כרטיסיות ל"${label}". החיבור לשרת נקטע באמצע; ננסה להמשיך מאותו מקום אוטומטית בעוד כמה דקות (או "נתח עכשיו" ברשימת הממתינים).` : `החיבור לשרת נקטע, "${label}" נשמר ברשימת הממתינים. ננסה שוב אוטומטית בעוד כמה דקות (או "נתח עכשיו").`)
+        : (res.partial ? `נוספו ${res.partial} כרטיסיות ל"${label}". השאר ינותח אוטומטית כשתהיה רשת.` : `נשמר: "${label}" — ינותח אוטומטית כשתהיה רשת.`))
     : (res.count === 1 ? `נוספה כרטיסייה אחת ל"${label}".` : `נוספו ${res.count} כרטיסיות ל"${label}".`) + skipNote + failNote;
   el('new-confirm').style.display = 'block';
 }
@@ -2602,7 +2630,7 @@ el('btn-check').addEventListener('click', async () => {
     el('rev-next-wrap').style.display='block'; el('post-feedback-actions').style.display='flex';
     applyAssessment(currentCard, assessment); refreshAllViews();
   }catch(e){
-    if(e instanceof TypeError || !navigator.onLine){
+    if(isNetworkError(e)){
       transientOffline = true; applyCheckModeUI(); showToast('אין חיבור — עברנו לבדיקה עצמית');
     } else {
       el('rev-err').textContent='לא הצלחתי לבדוק את זה כרגע: '+(e.message||e); el('rev-err').style.display='block';
